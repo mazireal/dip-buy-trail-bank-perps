@@ -41,7 +41,7 @@ async function prices() {
 async function order(symbol, side, qty) {
   state.n += 1; save();
   const body = { symbol, asset_class: 'crypto', side, qty: String(qty),
-    time_in_force: 'gtc',
+    type: 'market', time_in_force: 'gtc',
     client_order_id: `mf1.${COMMIT8}.${state.n}` };
   const r = await api('/v1/orders', { method: 'POST', body: JSON.stringify(body) });
   console.log(new Date().toISOString(), 'ORDER', symbol, side, qty, JSON.stringify(r).slice(0, 200));
