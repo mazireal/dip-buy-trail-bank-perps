@@ -35,7 +35,7 @@ async function prices() {
     body: JSON.stringify({ type: 'allMids' }), signal: AbortSignal.timeout(60_000) });
   const mids = await res.json();
   const out = {};
-  for (const s of SYMBOLS) { const p = Number(mids[s.split('-')[0]]); if (p > 0) out[s] = p; }
+  for (const s of SYMBOLS) { const p = Number(mids?.[s.split('-')[0]]); if (p > 0) out[s] = p; }
   return out;
 }
 async function order(symbol, side, qty) {
