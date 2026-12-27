@@ -22,7 +22,7 @@ if (existsSync(STATE_FILE)) { try { state = JSON.parse(readFileSync(STATE_FILE, 
 const save = () => writeFileSync(STATE_FILE, JSON.stringify(state));
 
 async function api(path, init = {}) {
-  const res = await fetch(API + path, { ...init, signal: AbortSignal.timeout(30_000),
+  const res = await fetch(API + path, { ...init, signal: AbortSignal.timeout(60_000),
     headers: { accept: 'application/json', 'content-type': 'application/json',
       authorization: `Bearer ${KEY}`, ...(init.headers || {}) } });
   const text = await res.text();
@@ -32,7 +32,7 @@ async function api(path, init = {}) {
 async function prices() {
   const res = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'allMids' }), signal: AbortSignal.timeout(15_000) });
+    body: JSON.stringify({ type: 'allMids' }), signal: AbortSignal.timeout(60_000) });
   const mids = await res.json();
   const out = {};
   for (const s of SYMBOLS) { const p = Number(mids[s.split('-')[0]]); if (p > 0) out[s] = p; }
@@ -104,7 +104,7 @@ async function seed() {
         body: JSON.stringify({ type: 'candleSnapshot', req: {
           coin: symbol.split('-')[0], interval: '5m',
           startTime: end - 4 * 3600_000, endTime: end } }),
-        signal: AbortSignal.timeout(15_000) });
+        signal: AbortSignal.timeout(60_000) });
       const candles = await res.json();
       const closes = candles.map(c => Number(c.c)).filter(p => p > 0);
       if (closes.length) state.hist[symbol] = closes.slice(-240);
