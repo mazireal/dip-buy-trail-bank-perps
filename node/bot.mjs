@@ -1,10 +1,14 @@
-// Dip-Buy Trail-Bank: live perps bot for predicted-perps-week-01.
-// Strategy: never buy the top. Enter long only after a >=1.2% dip from the
-// rolling 4h high with a bounce tick; enter short only after a >=1.2% rip
-// from the rolling 4h low with a fade tick. Exit: TP +4%, SL -2%, trailing
-// stop 1.2% behind the best price once +2% is reached. Few high-conviction
-// trades, 18% of equity notional per symbol, max 2 symbols at once, sized
-// for MPPM(gamma=10): steady risk-adjusted return beats lottery variance.
+// Caspian LIT Trap: live perps bot for predicted-perps-week-01.
+// Strategy: Liquidity Inducement Trap (LIT). Wait for a fake breakout that
+// grabs liquidity beyond a clear swing high/low (>=0.15% beyond the swing),
+// then enter AGAINST the trapped side only after price rejects back inside
+// the range, displaces >=0.25% from the trap extreme and shifts market
+// structure (MSS displacement leg). Stop-loss sits
+// just beyond the trap extreme (risk capped 0.2%-1.2%); take-profit is the
+// opposing liquidity pool (prior swing) when it pays >=2.5R, otherwise a
+// fixed 2.5R target. Trailing stop 0.8% behind best price once +1.5% is
+// reached banks gains. Few high-conviction trades, 15% of equity notional
+// per symbol, max 2 symbols, 90-tick cooldown per symbol, never chase.
 // Prices: Hyperliquid public allMids. Orders: predicted.gg API, every race
 // order tagged mf1.<commit8>.<n>. Env: CT_API_KEY, RACE_COMMIT8.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -13,8 +17,11 @@ const API = process.env.PREDICTED_API_URL || 'https://api.predicted.gg';
 const KEY = process.env.CT_API_KEY;
 const COMMIT8 = process.env.RACE_COMMIT8 || '00000000';
 const SYMBOLS = ['BTC-PERP.HYPERLIQUID', 'ETH-PERP.HYPERLIQUID', 'SOL-PERP.HYPERLIQUID'];
-const DIP = 0.012, TP = 0.04, SL = 0.02, TRAIL_ARM = 0.02, TRAIL = 0.012;
-const SIZE_FRAC = 0.18, MAX_POS = 2, POLL_MS = 60_000;
+const GRAB = 0.0015, REJECT = 0.0025, MIN_RISK = 0.002, MAX_RISK = 0.012;
+const RR = 2.5, TRAIL_ARM = 0.015, TRAIL = 0.008, COOLDOWN = 90;
+// Legacy exits for positions opened before the LIT switch.
+const LEGACY_TP = 0.04, LEGACY_SL = 0.02, LEGACY_TRAIL = 0.012;
+const SIZE_FRAC = 0.15, MAX_POS = 2, POLL_MS = 60_000;
 const STATE_FILE = new URL('./bot-state.json', import.meta.url).pathname;
 
 let state = { n: 0, hist: {}, trades: {} };
@@ -50,16 +57,50 @@ async function order(symbol, side, qty) {
 const qtyFor = (equity, price) => Math.max(0.0001,
   Math.floor((equity * SIZE_FRAC / price) * 10000) / 10000);
 
+// LIT signal: inducement grab beyond a swing, rejection back inside,
+// displacement + market-structure shift, entry against the trapped side.
+// Returns { side, sl, tp, risk } or null. Never chase: no grab, no trade.
+function litSignal(h, price) {
+  if (h.length < 100) return null;
+  const ref = h.slice(-100, -12), recent = h.slice(-12), prev = h[h.length - 2];
+  const swingHi = Math.max(...ref), swingLo = Math.min(...ref);
+  const trapHi = Math.max(...recent), trapLo = Math.min(...recent);
+  const dispDown = h[h.length - 1] < prev && prev < h[h.length - 3];
+  const dispUp = h[h.length - 1] > prev && prev > h[h.length - 3];
+  // Bull trap: liquidity grabbed above swingHi, price rejected back below
+  // it with a displacement leg down (MSS) -> short against trapped longs.
+  if (trapHi >= swingHi * (1 + GRAB) && price < swingHi &&
+      price <= trapHi * (1 - REJECT) && dispDown) {
+    const sl = trapHi * 1.001, risk = sl / price - 1;
+    if (risk < MIN_RISK || risk > MAX_RISK) return null;
+    const reward = 1 - swingLo / price;
+    const tp = reward >= RR * risk ? swingLo : price * (1 - RR * risk);
+    return { side: 'short', sl, tp, risk };
+  }
+  // Bear trap: liquidity grabbed below swingLo, price reclaimed above it
+  // with a displacement leg up (MSS) -> long against trapped shorts.
+  if (trapLo <= swingLo * (1 - GRAB) && price > swingLo &&
+      price >= trapLo * (1 + REJECT) && dispUp) {
+    const sl = trapLo * 0.999, risk = 1 - sl / price;
+    if (risk < MIN_RISK || risk > MAX_RISK) return null;
+    const reward = swingHi / price - 1;
+    const tp = reward >= RR * risk ? swingHi : price * (1 + RR * risk);
+    return { side: 'long', sl, tp, risk };
+  }
+  return null;
+}
+
 async function tick() {
   const [account, posList, px] = await Promise.all([
     api('/v1/account'), api('/v1/positions'), prices()]);
+  state.ticks = (state.ticks ?? 0) + 1;
   const equity = Number(account.equity ?? account.cash ?? 100000);
   const positions = new Map((posList.items || []).map(p => [p.symbol, p]));
   let open = [...positions.values()].filter(p => Number(p.qty) !== 0).length;
 
   for (const symbol of SYMBOLS) {
     const price = px[symbol]; if (!price) continue;
-    const h = state.hist[symbol] = [...(state.hist[symbol] || []), price].slice(-240);
+    const h = state.hist[symbol] = [...(state.hist[symbol] || []), price].slice(-360);
     const pos = positions.get(symbol);
     const held = pos ? Number(pos.qty) : 0;
     const trade = state.trades[symbol];
@@ -68,25 +109,37 @@ async function tick() {
       const dir = held > 0 ? 1 : -1;
       const ret = dir * (price / trade.entry - 1);
       trade.best = Math.max(trade.best ?? ret, ret);
-      const trailHit = trade.best >= TRAIL_ARM && ret <= trade.best - TRAIL;
-      if (ret >= TP || ret <= -SL || trailHit) {
+      let exitWhy = null;
+      if (trade.sl && trade.tp) { // LIT trade: structural SL/TP prices.
+        if (dir > 0 ? price <= trade.sl : price >= trade.sl) exitWhy = 'sl';
+        else if (dir > 0 ? price >= trade.tp : price <= trade.tp) exitWhy = 'tp';
+        else if (trade.best >= TRAIL_ARM && ret <= trade.best - TRAIL) exitWhy = 'trail';
+      } else { // Legacy pre-LIT position: keep the original exit rules.
+        if (ret >= LEGACY_TP) exitWhy = 'tp';
+        else if (ret <= -LEGACY_SL) exitWhy = 'sl';
+        else if (trade.best >= 0.02 && ret <= trade.best - LEGACY_TRAIL) exitWhy = 'trail';
+      }
+      if (exitWhy) {
         await order(symbol, held > 0 ? 'sell' : 'buy', Math.abs(held));
-        console.log('EXIT', symbol, 'ret', ret.toFixed(4), trailHit ? 'trail' : ret >= TP ? 'tp' : 'sl');
+        console.log('EXIT', symbol, 'ret', ret.toFixed(4), exitWhy);
         delete state.trades[symbol]; open -= 1;
+        (state.cool ??= {})[symbol] = (state.ticks ?? 0) + COOLDOWN;
       }
       continue;
     }
-    if (held !== 0 || open >= MAX_POS || h.length < 30) continue;
-    const hi = Math.max(...h), lo = Math.min(...h), prev = h[h.length - 2];
-    const dip = price / hi - 1, rip = price / lo - 1;
-    if (dip <= -DIP && price > prev) {
+    if (held !== 0 || open >= MAX_POS) continue;
+    if ((state.cool?.[symbol] ?? 0) > (state.ticks ?? 0)) continue;
+    const sig = litSignal(h, price);
+    if (sig) {
       const q = qtyFor(equity, price);
-      await order(symbol, 'buy', q);
-      state.trades[symbol] = { entry: price, best: 0, side: 'long' }; open += 1;
-    } else if (rip >= DIP && price < prev) {
-      const q = qtyFor(equity, price);
-      await order(symbol, 'sell', q);
-      state.trades[symbol] = { entry: price, best: 0, side: 'short' }; open += 1;
+      await order(symbol, sig.side === 'long' ? 'buy' : 'sell', q);
+      state.trades[symbol] = { entry: price, best: 0, side: sig.side,
+        sl: sig.sl, tp: sig.tp, risk: sig.risk, strat: 'LIT' };
+      (state.cool ??= {})[symbol] = (state.ticks ?? 0) + COOLDOWN;
+      open += 1;
+      console.log('LIT ENTRY', symbol, sig.side, 'entry', price,
+        'sl', sig.sl.toFixed(2), 'tp', sig.tp.toFixed(2),
+        'risk%', (sig.risk * 100).toFixed(2));
     }
   }
   save();
